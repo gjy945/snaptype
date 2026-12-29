@@ -17,7 +17,7 @@ a = Analysis(
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
-    excludes=['winsdk', 'winsdk.windows', 'winsdk.windows.globalization', 'winsdk.windows.graphics', 'winsdk.windows.graphics.imaging', 'winsdk.windows.media', 'winsdk.windows.media.ocr', 'winsdk.windows.security', 'winsdk.windows.security.cryptography'],
+    excludes=['winsdk', 'winsdk.windows', 'winsdk.windows.globalization', 'winsdk.windows.graphics', 'winsdk.windows.graphics.imaging', 'winsdk.windows.media', 'winsdk.windows.media.ocr', 'winsdk.windows.security', 'winsdk.windows.security.cryptography', 'onnxruntime.transformers', 'tox', 'pytest'],
     noarchive=False,
     optimize=0,
 )
