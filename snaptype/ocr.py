@@ -462,8 +462,10 @@ def _repair_digit_letters(word: str) -> str:
 
     ``c0mpany`` -> ``company`` and ``air1ine`` -> ``airline``, while ``2024``
     and ``3.14`` stay untouched because their digits are not next to letters.
+    Only pure-ASCII words are repaired, so Chinese text such as ``我是中国人0``
+    is left for :func:`fix_cjk_punctuation` to turn into ``我是中国人。``.
     """
-    if len(word) < 3:
+    if len(word) < 3 or not word.isascii():
         return word
     if sum(1 for ch in word if ch.isalpha()) < 2:
         return word
@@ -481,6 +483,36 @@ def _repair_digit_letters(word: str) -> str:
     if changed and out.isascii():
         out = _repair_l_confusions(out)
     return out
+
+
+_CJK_CHAR_RE = re.compile(rf"[{_CJK_CHARS}]")
+_CJK_ASCII_PUNCT_RE = re.compile(rf"(?<=[{_CJK_CHARS}])([,.!?:;()])")
+_CJK_STOP_RE = re.compile(rf"(?<=[{_CJK_CHARS}])[0oO](?=$|[\s{_CJK_PUNCT}])")
+_FULLWIDTH_PUNCT = {
+    ",": "，",
+    ".": "。",
+    "!": "！",
+    "?": "？",
+    ":": "：",
+    ";": "；",
+    "(": "（",
+    ")": "）",
+}
+
+
+def fix_cjk_punctuation(text: str) -> str:
+    """Repair Chinese punctuation that OCR tends to read as ASCII look-alikes.
+
+    The full stop ``。`` is a small circle and is frequently recognized as
+    ``0`` / ``o`` / ``O`` (or dropped in favour of half-width ``.``); half-width
+    ``, ! ? : ;`` right after Chinese characters are also folded to full-width.
+    English text without CJK characters is returned unchanged.
+    """
+    if not text or not _CJK_CHAR_RE.search(text):
+        return text
+    text = _CJK_STOP_RE.sub("。", text)
+    text = _CJK_ASCII_PUNCT_RE.sub(lambda m: _FULLWIDTH_PUNCT[m.group(1)], text)
+    return text
 
 
 @dataclass(frozen=True)
@@ -642,6 +674,29 @@ class RapidOcrEngine:
             return np.ascontiguousarray(array[..., :3])
         return array
 
+    @staticmethod
+    def _pad_image(
+        bgr: np.ndarray, min_width: int = 640, min_height: int = 200, margin: int = 16
+    ) -> np.ndarray:
+        """Center the image on a white canvas with a margin.
+
+        RapidOCR's detector drops small punctuation sitting right at the crop
+        edge (e.g. a trailing ``。`` or ``!`` in a tight screenshot); a white
+        margin and a normal-sized canvas make it recognize the whole line.
+        """
+        array = np.ascontiguousarray(bgr)
+        height, width = array.shape[:2]
+        out_w = max(width + 2 * margin, min_width)
+        out_h = max(height + 2 * margin, min_height)
+        if array.ndim == 2:
+            canvas = np.full((out_h, out_w), 255, dtype=np.uint8)
+        else:
+            canvas = np.full((out_h, out_w, array.shape[2]), 255, dtype=np.uint8)
+        y = (out_h - height) // 2
+        x = (out_w - width) // 2
+        canvas[y : y + height, x : x + width] = array
+        return canvas
+
     def _detect(self, image: np.ndarray) -> list[_BoxItem]:
         try:
             result, _ = self._ocr(self._to_bgr(image))
@@ -676,14 +731,15 @@ class RapidOcrEngine:
 
     def _recognize_line(self, frame: np.ndarray, started: float) -> OcrOutcome:
         raw_texts: list[str] = []
-        items = self._detect(frame)
+        items = self._detect(self._pad_image(self._to_bgr(frame)))
         text = _all_text_from_items(items, keep_spaces=True)
         raw_texts.append(text)
         if not text:
             normalized, _ = normalize_word_image(frame)
-            items = self._detect(normalized)
+            items = self._detect(self._pad_image(self._to_bgr(normalized)))
             text = _all_text_from_items(items, keep_spaces=True)
             raw_texts.append(text)
+        text = fix_cjk_punctuation(text)
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return OcrOutcome(
             word=text or None,
@@ -725,7 +781,7 @@ class RapidOcrEngine:
                 readings.append((norm_word, norm_score, "layout"))
 
         if not readings:
-            items = self._detect(frame)
+            items = self._detect(self._pad_image(self._to_bgr(frame)))
             raw_raw = _all_text_from_items(items, keep_spaces=True)
             raw_texts.append(raw_raw)
             raw_word, raw_score = _pick_word_from_items(items, frame.shape[1], frame.shape[0])
@@ -735,7 +791,7 @@ class RapidOcrEngine:
         chosen: tuple[str, float, str] | None = None
         for reading in readings:
             chosen = _merge_readings(chosen, reading)
-        word = _repair_digit_letters(chosen[0]) if chosen else None
+        word = fix_cjk_punctuation(_repair_digit_letters(chosen[0])) if chosen else None
         source = chosen[2] if chosen else "rapid"
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         return OcrOutcome(

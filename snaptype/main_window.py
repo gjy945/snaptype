@@ -29,6 +29,7 @@ from PyQt6.QtWidgets import (
 from . import __version__, icons
 from .automator import AutomatorWorker, dash_label
 from .ocr import create_ocr_engine
+from .typing import click_at
 from .overlay import RegionSelector
 from .region import Region
 from .theme import PRIMARY
@@ -70,6 +71,7 @@ DEFAULT_CONFIG = {
     "minimize_on_start": True,
     "mode": "word",
     "auto_repair": True,
+    "click_on_start": True,
     "region": None,
 }
 
@@ -111,6 +113,7 @@ def load_config() -> dict:
     cfg["minimize_on_start"] = bool(raw.get("minimize_on_start", True))
     cfg["mode"] = "line" if str(raw.get("mode", "word")).lower() == "line" else "word"
     cfg["auto_repair"] = bool(raw.get("auto_repair", True))
+    cfg["click_on_start"] = bool(raw.get("click_on_start", True))
     region = Region.from_dict(raw["region"]) if isinstance(raw.get("region"), dict) else None
     if region is not None and region.fits_inside(list_physical_monitors()):
         cfg["region"] = region
@@ -193,6 +196,7 @@ class MainWindow(QMainWindow):
         self._minimize_on_start = bool(self._config["minimize_on_start"])
         self._mode = str(self._config.get("mode", "word"))
         self._auto_repair = bool(self._config.get("auto_repair", True))
+        self._click_on_start = bool(self._config.get("click_on_start", True))
 
         self._running = False
         self._closing = False
@@ -542,6 +546,22 @@ class MainWindow(QMainWindow):
         )
         toggle_row_2.addWidget(self._minimize_btn, 1)
         card.body.addLayout(toggle_row_2)
+
+        toggle_row_3 = QHBoxLayout()
+        toggle_row_3.setSpacing(8)
+        self._click_start_btn = QPushButton("开始时点击选区")
+        self._click_start_btn.setObjectName("toggleChip")
+        self._click_start_btn.setCheckable(True)
+        self._click_start_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._click_start_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self._click_start_btn.setFixedHeight(32)
+        self._click_start_btn.setToolTip(
+            "开启后，每次点「开始追捕」时会先用鼠标点一下选区中心，让页面输入框获得焦点"
+            "（解决开始后没反应、要手动敲一下才动的问题）。\n"
+            "如果选区中心有链接 / 按钮不想被点到，可以关闭。"
+        )
+        toggle_row_3.addWidget(self._click_start_btn, 1)
+        card.body.addLayout(toggle_row_3)
         return card
 
     def _build_stats_card(self) -> Card:
@@ -575,6 +595,7 @@ class MainWindow(QMainWindow):
         self._minimize_btn.setChecked(self._minimize_on_start)
         self._line_mode_btn.setChecked(self._mode == "line")
         self._repair_btn.setChecked(self._auto_repair)
+        self._click_start_btn.setChecked(self._click_on_start)
 
     def _connect_signals(self) -> None:
         self._region_button.clicked.connect(lambda: self.begin_select("button"))
@@ -588,6 +609,7 @@ class MainWindow(QMainWindow):
         self._minimize_btn.toggled.connect(self._on_minimize_toggled)
         self._line_mode_btn.toggled.connect(self._on_line_mode_toggled)
         self._repair_btn.toggled.connect(self._on_auto_repair_toggled)
+        self._click_start_btn.toggled.connect(self._on_click_on_start_toggled)
         self._selector.selected.connect(self._on_region_selected)
         self._selector.cancelled.connect(self._on_region_cancelled)
 
@@ -600,6 +622,7 @@ class MainWindow(QMainWindow):
             "minimize_on_start": bool(self._minimize_on_start),
             "mode": self._mode,
             "auto_repair": bool(self._auto_repair),
+            "click_on_start": bool(self._click_on_start),
             "region": self._region.to_dict() if self._region is not None else None,
         }
         try:
@@ -832,6 +855,22 @@ class MainWindow(QMainWindow):
                 self._set_inline("目标窗口失去焦点，请重新按 F9 开始", "warn")
                 return
         self._target_hwnd = target
+
+        if self._click_on_start:
+            # Many typing pages only accept keys while their input box has
+            # focus (which is lost when the SnapType window was clicked).  A
+            # single click on the region restores that focus so the first word
+            # is not swallowed.
+            click_at(
+                self._region.left + self._region.width // 2,
+                self._region.top + self._region.height // 2,
+            )
+            time.sleep(0.03)
+            if get_foreground_window() != target:
+                if not focus_window(target):
+                    self._set_header("未开始", "amber")
+                    self._set_inline("目标窗口失去焦点，请重新按 F9 开始", "warn")
+                    return
 
         # Fresh run statistics.
         self._stats = {"words": 0, "chars": 0}
@@ -1089,6 +1128,10 @@ class MainWindow(QMainWindow):
         self._auto_repair = bool(checked)
         if self._worker is not None:
             self._worker.auto_repair = bool(checked)
+        self._save_config()
+
+    def _on_click_on_start_toggled(self, checked: bool) -> None:
+        self._click_on_start = bool(checked)
         self._save_config()
 
     # ----------------------------------------------------------------- history

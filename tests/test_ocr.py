@@ -472,6 +472,21 @@ class UniversalTextTests(unittest.TestCase):
         self.assertEqual(_repair_digit_letters("2024-12-29"), "2024-12-29")
         self.assertEqual(_repair_digit_letters("3.14"), "3.14")
         self.assertEqual(_repair_digit_letters("café"), "café")
+        # Chinese text is never rewritten by the letter repair.
+        self.assertEqual(_repair_digit_letters("我是中国人0"), "我是中国人0")
+
+    def test_cjk_punctuation_repair(self):
+        from snaptype.ocr import fix_cjk_punctuation
+
+        self.assertEqual(fix_cjk_punctuation("我是中国人0"), "我是中国人。")
+        self.assertEqual(fix_cjk_punctuation("我是中国人o"), "我是中国人。")
+        self.assertEqual(fix_cjk_punctuation("你好0 世界"), "你好。 世界")
+        self.assertEqual(fix_cjk_punctuation("你好,世界!"), "你好，世界！")
+        self.assertEqual(fix_cjk_punctuation("苹果，香蕉!"), "苹果，香蕉！")
+        self.assertEqual(fix_cjk_punctuation("第0章"), "第0章")
+        # English-only text is left untouched.
+        self.assertEqual(fix_cjk_punctuation("Hello, world! 2024."), "Hello, world! 2024.")
+        self.assertEqual(fix_cjk_punctuation("don't"), "don't")
 
 
 class UniversalOcrTests(unittest.TestCase):
@@ -520,6 +535,33 @@ class UniversalOcrTests(unittest.TestCase):
                 self.assertEqual(out.word, text, out.raw_text)
         out = self.run_ocr(self.render("中文识别测试，你好！", "msyh.ttc", 48), mode="line")
         self.assertEqual(out.word, "中文识别测试，你好！", out.raw_text)
+
+    def test_tight_chinese_line_keeps_trailing_full_stop(self):
+        # A tight crop around "今天天气很好。" used to lose the trailing "。"
+        # in line mode; the white margin keeps it.
+        font = ImageFont.truetype(str(FONT_DIR / "msyh.ttc"), 48)
+        text = "今天天气很好。"
+        tmp = Image.new("RGB", (10, 10))
+        bbox = ImageDraw.Draw(tmp).textbbox((0, 0), text, font=font)
+        img = Image.new("RGB", (bbox[2] - bbox[0] + 4, bbox[3] - bbox[1] + 4), "white")
+        ImageDraw.Draw(img).text((2 - bbox[0], 2 - bbox[1]), text, fill="black", font=font)
+        bgr = np.array(img)[:, :, ::-1].copy()
+        out = self.run_ocr(bgr, mode="line")
+        self.assertEqual(out.word, text, out.raw_text)
+
+    def test_chinese_period_screenshot(self):
+        path = ASSETS / "chinese_period.png"
+        if not path.exists():
+            self.skipTest("chinese period asset missing")
+        img = np.array(Image.open(path).convert("RGB"))[:, :, ::-1].copy()
+        for mode in ("word", "line"):
+            with self.subTest(mode=mode):
+                out = self.run_ocr(img, mode=mode)
+                self.assertEqual(out.word, "我是中国人。", out.raw_text)
+        # OCR reading the "。" as "0" is corrected to the full stop as well.
+        from snaptype.ocr import fix_cjk_punctuation
+
+        self.assertEqual(fix_cjk_punctuation("我是中国人0"), "我是中国人。")
 
     def test_spaced_game_words_across_fonts(self):
         fonts = ["segoeuib.ttf", "arialbd.ttf", "georgiab.ttf", "consolab.ttf"]
