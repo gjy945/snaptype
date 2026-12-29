@@ -51,6 +51,15 @@ python app.py
 
 > 如果 `pip` 因系统代理报错，可尝试：`pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple --proxy ""`
 
+### 打包成 exe
+
+```powershell
+pip install pyinstaller
+pyinstaller --noconfirm SnapType.spec
+```
+
+产物为 `dist/SnapType.exe`（单文件、无控制台窗口，已内置 RapidOCR 模型与 onnxruntime / OpenCV 依赖，不需要目标电脑安装 OCR 语言包）。配置保存在 exe 同目录的 `config.json`。
+
 ## 使用方法
 
 1. 打开游戏 / 目标窗口，让大号单词完整露出来。
