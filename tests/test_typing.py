@@ -14,6 +14,7 @@ from snaptype.typing import (
     MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MOVE,
     SCANCODE_SHIFT,
+    build_backspace_events,
     build_char_events,
     build_click_events,
     build_text_events,
@@ -75,6 +76,15 @@ class EventBuildingTests(unittest.TestCase):
         self.assertEqual(build_char_events("-")[0].ki.wScan, 0x0C)
         self.assertEqual(build_char_events("\n")[0].ki.wScan, 0x1C)
         self.assertEqual(len(build_text_events("a1b c")), 5 * 2)
+
+    def test_backspace_events_are_scan_code_press_release_pairs(self):
+        events = build_backspace_events(3)
+        self.assertEqual(len(events), 6)
+        for index, event in enumerate(events):
+            self.assertEqual(event.ki.wScan, 0x0E)
+            expected = KEYEVENTF_SCANCODE | (KEYEVENTF_KEYUP if index % 2 else 0)
+            self.assertEqual(event.ki.dwFlags, expected)
+        self.assertEqual(build_backspace_events(0), [])
 
     def test_unicode_characters_are_sent_as_unicode(self):
         from snaptype.typing import KEYEVENTF_UNICODE

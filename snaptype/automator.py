@@ -13,7 +13,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 from .ocr import OcrUnavailableError, contains_dash, create_ocr_engine
 from .preprocess import count_progress
 from .region import Region
-from .typing import InputBlockedError, click_at, send_text
+from .typing import InputBlockedError, click_at, send_backspace, send_text
 from .winutil import get_foreground_window
 
 
@@ -57,6 +57,15 @@ class WordGate:
             return None
         self.last_emitted_key = key
         return word
+
+    def reset_typed(self) -> None:
+        """Forget the last typed word so the same word can be confirmed and
+        typed again (used when a stuck word is restarted from scratch)."""
+        self.last_typed_key = None
+        self.last_emitted_key = None
+        self.pending_key = None
+        self.pending_text = None
+        self.pending_count = 0
 
     def feed(self, word: str | None) -> str | None:
         """Feed one OCR reading; return the word to type once it is confirmed."""
@@ -107,6 +116,16 @@ class AutomatorWorker(QThread):
     # treating the word as stalled and repairing it.
     VERIFY_SETTLE_S = 0.05
     MAX_REPAIR_ATTEMPTS = 6
+    # Word mode: when repairing the remaining letters does not move the game
+    # forward, refocus and type the whole word again from scratch (up to
+    # MAX_STUCK_RESTARTS times) instead of waiting forever.
+    STUCK_RESTART_S = 0.35
+    MAX_STUCK_RESTARTS = 3
+    # Line mode: if the same text is still on screen this long after typing,
+    # the page probably did not accept the input (wrong character / lost
+    # keys), so clear the input box and type it again (up to LINE_MAX_RETRIES).
+    LINE_STUCK_TIMEOUT_S = 1.2
+    LINE_MAX_RETRIES = 3
 
     def __init__(
         self,
@@ -185,6 +204,8 @@ class AutomatorWorker(QThread):
         pending_typed_at = 0.0
         pending_attempts = 0
         pending_clicked = False
+        pending_restarts = 0
+        stuck_notified = False
         self.status_changed.emit("scanning", "扫描中")
 
         while not self._stop_event.is_set():
@@ -239,6 +260,8 @@ class AutomatorWorker(QThread):
                 pending_word = None
                 pending_attempts = 0
                 pending_clicked = False
+                pending_restarts = 0
+                stuck_notified = False
                 gate.feed(None)
                 await asyncio.sleep(self.POLL_INTERVAL_S)
                 continue
@@ -247,11 +270,14 @@ class AutomatorWorker(QThread):
             word = outcome.word
 
             # ---- verify that the word we typed actually completed ----------
-            # Repair (re-sending missing letters / clicking the word to restore
-            # focus) only makes sense for word-by-word games that highlight
-            # typed letters in green.  In line mode, or with auto-repair off,
-            # the source text usually stays on screen after typing, so we just
-            # wait for it to change instead of typing it again.
+            # Word mode with auto-repair: games highlight typed letters in
+            # green, so the green prefix tells how far typing got; we send the
+            # missing letters, or refocus and retype the whole word from scratch
+            # when the page still does not advance (never wait forever).
+            # Line mode with auto-repair: the source text usually stays on
+            # screen after typing, so a line that is still unchanged after a
+            # while was probably not accepted (wrong character / lost keys) -
+            # clear the input box and type it again.
             repair_enabled = self.mode == "word" and self.auto_repair
             if pending_word is not None:
                 if not word:
@@ -270,14 +296,76 @@ class AutomatorWorker(QThread):
                     # word that happens to be a substring.
                     same = count_progress(raw) > 0
                 if same:
-                    if not repair_enabled or now - pending_typed_at < self.VERIFY_SETTLE_S:
+                    if now - pending_typed_at < self.VERIFY_SETTLE_S:
                         await asyncio.sleep(self.POLL_INTERVAL_S)
                         continue
-                    if pending_attempts >= self.MAX_REPAIR_ATTEMPTS:
+                    if not repair_enabled:
+                        # Auto-repair off: just wait for the text to change.
+                        # Line mode with auto-repair on: a typing page that did
+                        # not advance after the line was typed means the input
+                        # was wrong; clear the input box and retype the line.
+                        if (
+                            self.mode == "line"
+                            and self.auto_repair
+                            and now - pending_typed_at >= self.LINE_STUCK_TIMEOUT_S
+                        ):
+                            if pending_attempts <= self.LINE_MAX_RETRIES:
+                                if get_foreground_window() != self.target_hwnd:
+                                    self._finish_reason = "focus"
+                                    return
+                                self.status_changed.emit("repairing", "正在修正")
+                                send_backspace(len(pending_word) + 2)
+                                await asyncio.sleep(0.02)
+                                send_text(pending_word, self.char_interval_ms)
+                                pending_typed_at = time.perf_counter()
+                                pending_attempts += 1
+                                last_signature = None
+                                await asyncio.sleep(self.POLL_INTERVAL_S)
+                                continue
+                            if not stuck_notified:
+                                stuck_notified = True
+                                self.status_changed.emit("stuck", "卡住了")
                         await asyncio.sleep(self.POLL_INTERVAL_S)
                         continue
                     progress = count_progress(raw)
                     progress = max(0, min(len(pending_word), int(progress)))
+                    if pending_attempts >= self.MAX_REPAIR_ATTEMPTS:
+                        # Repairing the remaining letters did not move the game
+                        # forward (wrong OCR reading, lost focus, ...).  Retype
+                        # the whole word from scratch instead of waiting forever;
+                        # on a green-progress game a word typed again completes
+                        # even after a wrong letter.
+                        if pending_restarts < self.MAX_STUCK_RESTARTS:
+                            pending_restarts += 1
+                            if get_foreground_window() != self.target_hwnd:
+                                self._finish_reason = "focus"
+                                return
+                            if progress == 0:
+                                click_at(
+                                    self.region.left + self.region.width // 2,
+                                    self.region.top + self.region.height // 2,
+                                )
+                                await asyncio.sleep(0.03)
+                                if get_foreground_window() != self.target_hwnd:
+                                    self._finish_reason = "focus"
+                                    return
+                            gate.reset_typed()
+                            pending_word = None
+                            last_typed_word = None
+                            pending_attempts = 0
+                            pending_clicked = False
+                            stuck_notified = False
+                            next_allowed = time.perf_counter() + self.STUCK_RESTART_S
+                            last_signature = None
+                            last_ocr_at = 0.0
+                            self.status_changed.emit("repairing", "正在修正")
+                            await asyncio.sleep(self.POLL_INTERVAL_S)
+                            continue
+                        if not stuck_notified:
+                            stuck_notified = True
+                            self.status_changed.emit("stuck", "卡住了")
+                        await asyncio.sleep(self.POLL_INTERVAL_S)
+                        continue
                     remaining = pending_word[progress:]
                     if not remaining:
                         await asyncio.sleep(self.POLL_INTERVAL_S)
@@ -312,11 +400,15 @@ class AutomatorWorker(QThread):
                 if repair_enabled and count_progress(raw) > 0:
                     pending_word = word
                     last_typed_word = word
+                    pending_attempts = 1
+                    stuck_notified = False
                     continue
                 # Otherwise the typed word completed.
                 pending_word = None
                 pending_attempts = 0
                 pending_clicked = False
+                pending_restarts = 0
+                stuck_notified = False
                 if now < next_allowed:
                     # The interval wait ends with a fresh read of the new word.
                     last_ocr_at = 0.0

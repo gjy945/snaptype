@@ -967,7 +967,20 @@ class MainWindow(QMainWindow):
             self._set_inline(f"已输入完成 · 等待 {self._word_interval} ms 后识别下一个词", "neutral")
         elif code == "repairing":
             self._set_header("修正中", "amber")
-            self._set_inline(f"「{current}」没有完全输入成功，正在自动补全修正…", "warn")
+            if self._mode == "line":
+                self._set_inline(f"「{current}」可能没有输入成功，正在清空并重新输入…", "warn")
+            else:
+                self._set_inline(f"「{current}」没有完全输入成功，正在自动补全修正…", "warn")
+        elif code == "stuck":
+            self._set_header("卡住了", "amber")
+            if self._mode == "line":
+                self._set_inline(
+                    f"「{current}」停留太久，自动重试仍未通过：请检查识别结果，或手动修正一下", "warn"
+                )
+            else:
+                self._set_inline(
+                    f"「{current}」多次重试仍未通过：请手动敲一下这个词，或检查选区 / 识别结果", "warn"
+                )
 
     def _on_worker_failed(self, message: str) -> None:
         self._last_error = message

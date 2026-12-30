@@ -81,6 +81,16 @@ class WordGateTests(unittest.TestCase):
         gate.feed(None)
         self.assertIsNone(gate.pending)
 
+    def test_reset_typed_allows_the_same_word_again(self):
+        gate = WordGate(2)
+        gate.feed("queue")
+        self.assertEqual(gate.feed("queue"), "queue")
+        self.assertIsNone(gate.feed("queue"))  # already typed
+        gate.reset_typed()
+        self.assertEqual(gate.should_emit("queue"), "queue")  # shown as candidate again
+        self.assertIsNone(gate.feed("queue"))  # needs confirmation again
+        self.assertEqual(gate.feed("queue"), "queue")
+
 
 class DashLabelTests(unittest.TestCase):
     def test_picks_the_line_containing_the_dash(self):
@@ -131,7 +141,16 @@ class WorkerSkipTests(unittest.TestCase):
             raise unittest.SkipTest(f"PyQt6 unavailable: {exc}")
         cls.app = QApplication.instance() or QApplication(sys.argv[:1])
 
-    def _run_worker(self, outcomes, skip_hyphenated: bool = True, progress=0, confirm_reads: int = 2):
+    def _run_worker(
+        self,
+        outcomes,
+        skip_hyphenated: bool = True,
+        progress=0,
+        confirm_reads: int = 2,
+        mode: str = "word",
+        auto_repair: bool = True,
+        configure=None,
+    ):
         region = Region(left=0, top=0, width=8, height=4, screen=0)
         worker = AutomatorWorker(
             region=region,
@@ -139,18 +158,28 @@ class WorkerSkipTests(unittest.TestCase):
             word_interval_ms=0,
             confirm_reads=confirm_reads,
             skip_hyphenated=skip_hyphenated,
+            mode=mode,
+            auto_repair=auto_repair,
         )
         worker.POLL_INTERVAL_S = 0.0
         worker.RECHECK_INTERVAL_S = 0.0
         worker.VERIFY_SETTLE_S = 0.0
-        typed, skipped, candidates, sent, events = [], [], [], [], []
+        if configure is not None:
+            configure(worker)
+        typed, skipped, candidates, sent, events, backspaces, statuses = [], [], [], [], [], [], []
         worker.typed.connect(lambda w, r, o, c: typed.append(w))
         worker.skipped.connect(lambda label, o, raw: skipped.append(label))
         worker.candidate.connect(lambda w, o, raw: candidates.append(w))
+        worker.status_changed.connect(lambda code, text: statuses.append(code))
 
         def fake_send(text, interval=0):
             sent.append(text)
             events.append(("send", text))
+
+        def fake_backspace(count=1):
+            backspaces.append(count)
+            events.append(("backspace", count))
+            return count
 
         def fake_click(x, y):
             events.append(("click", x, y))
@@ -167,6 +196,8 @@ class WorkerSkipTests(unittest.TestCase):
         engine = _ScriptedEngine(outcomes, worker)
         with mock.patch("snaptype.automator.get_foreground_window", return_value=4321), mock.patch(
             "snaptype.automator.send_text", side_effect=fake_send
+        ), mock.patch(
+            "snaptype.automator.send_backspace", side_effect=fake_backspace
         ), mock.patch("snaptype.automator.click_at", side_effect=fake_click), mock.patch(
             "snaptype.automator.count_progress", side_effect=fake_progress
         ):
@@ -177,6 +208,8 @@ class WorkerSkipTests(unittest.TestCase):
             "candidates": candidates,
             "sent": sent,
             "events": events,
+            "backspaces": backspaces,
+            "statuses": statuses,
         }
 
     @staticmethod
@@ -308,6 +341,55 @@ class WorkerSkipTests(unittest.TestCase):
         self.assertIn(("send", "both"), res["events"])
         self.assertEqual(sum(1 for e in res["events"] if e[0] == "click"), 1)
         self.assertEqual(res["sent"][-1], "queue")
+
+    def test_stuck_word_is_retyped_from_scratch_instead_of_freezing(self):
+        # The page never accepts "both" (wrong OCR reading / stuck input), so
+        # the repair attempts are used up.  The worker must not just sleep
+        # forever: it refocuses and types the word again from scratch (gate
+        # reset so the same word can be confirmed and typed again).
+        outcomes = [self._plain("both")] * 10 + [self._plain("queue")] * 2
+
+        def configure(worker):
+            worker.MAX_REPAIR_ATTEMPTS = 2
+            worker.MAX_STUCK_RESTARTS = 1
+            worker.STUCK_RESTART_S = 0.0
+
+        res = self._run_worker(outcomes, progress=0, configure=configure)
+        self.assertEqual(res["typed"], ["both", "both", "queue"])
+        # typed, one repair, restarted from scratch, one repair, then give up
+        self.assertEqual(res["sent"], ["both", "both", "both", "both", "queue"])
+        self.assertEqual(sum(1 for e in res["events"] if e[0] == "click"), 3)
+        self.assertEqual(res["statuses"].count("stuck"), 1)
+
+    def test_line_mode_retries_when_text_stays_on_screen(self):
+        # Line mode: the source line stays on screen after typing.  If the page
+        # did not advance (wrong character), clearing the input box and typing
+        # the line again beats waiting forever.
+        text = "我是中国人。"
+        outcomes = [self._plain(text)] * 6 + [self._plain("下一句。")] * 2
+
+        def configure(worker):
+            worker.LINE_STUCK_TIMEOUT_S = 0.0
+            worker.LINE_MAX_RETRIES = 3
+
+        res = self._run_worker(outcomes, mode="line", configure=configure)
+        self.assertEqual(res["typed"], [text, "下一句。"])
+        self.assertEqual(res["sent"], [text, text, text, text, "下一句。"])
+        self.assertEqual(res["backspaces"], [len(text) + 2] * 3)
+        self.assertEqual(res["statuses"].count("stuck"), 1)
+
+    def test_line_mode_without_auto_repair_waits_for_text_to_change(self):
+        text = "我是中国人。"
+        outcomes = [self._plain(text)] * 5 + [self._plain("下一句。")] * 2
+
+        def configure(worker):
+            worker.LINE_STUCK_TIMEOUT_S = 0.0
+
+        res = self._run_worker(outcomes, mode="line", auto_repair=False, configure=configure)
+        self.assertEqual(res["typed"], [text, "下一句。"])
+        self.assertEqual(res["sent"], [text, "下一句。"])
+        self.assertEqual(res["backspaces"], [])
+        self.assertNotIn("stuck", res["statuses"])
 
     def test_skip_switch_can_be_toggled_while_running(self):
         region = Region(left=0, top=0, width=8, height=4, screen=0)

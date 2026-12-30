@@ -18,6 +18,7 @@ KEYEVENTF_UNICODE = 0x0004
 KEYEVENTF_SCANCODE = 0x0008
 SCANCODE_SHIFT = 0x2A
 SCANCODE_ENTER = 0x1C
+SCANCODE_BACKSPACE = 0x0E
 
 MOUSEEVENTF_MOVE = 0x0001
 MOUSEEVENTF_LEFTDOWN = 0x0002
@@ -227,6 +228,23 @@ def click_at(x: int, y: int, restore_cursor: bool = True) -> bool:
         time.sleep(0.02)
         user32.SetCursorPos(original.x, original.y)
     return True
+
+
+def build_backspace_events(count: int = 1) -> list[INPUT]:
+    """Build ``count`` Backspace press/release pairs."""
+    events: list[INPUT] = []
+    for _ in range(max(0, int(count))):
+        events.append(_key_event(SCANCODE_BACKSPACE, False))
+        events.append(_key_event(SCANCODE_BACKSPACE, True))
+    return events
+
+
+def send_backspace(count: int = 1) -> int:
+    """Press Backspace ``count`` times (clear a stuck input box before retyping)."""
+    if count <= 0:
+        return 0
+    _send_events(build_backspace_events(count))
+    return int(count)
 
 
 def send_text(text: str, char_interval_ms: float = 0.0, hwnd: int | None = None) -> int:
